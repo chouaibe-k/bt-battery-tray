@@ -21,7 +21,7 @@ namespace BtBatteryTray
 {
     internal static class Program
     {
-        internal const string AppVersion = "1.2.0";
+        internal const string AppVersion = "1.3.0";
         private const string MutexName = "Local\\BtBatteryTray_SingleInstance_v1";
         internal static uint ShowFlyoutMessage;
 
@@ -90,6 +90,14 @@ namespace BtBatteryTray
         public string Transport;
         public DateTime LastUpdated;
         public string InstanceSummary;
+        public ulong BluetoothAddress;
+        public List<string> RootInstanceIds;
+        public bool IsPnpDisabled;
+
+        public BluetoothDeviceInfo()
+        {
+            RootInstanceIds = new List<string>();
+        }
 
         public string GetShortLabel()
         {
@@ -634,8 +642,12 @@ namespace BtBatteryTray
             new DEVPROPKEY("8c7ed206-3f8a-4827-b3ab-ae9e1faefc6c", 2);
         internal static readonly DEVPROPKEY DEVPKEY_Device_IsConnected =
             new DEVPROPKEY("83da6326-97a6-4088-9453-a1923f573b29", 15);
+        internal const uint CM_PROB_DISABLED = 22;
+
         internal static readonly DEVPROPKEY DEVPKEY_Bluetooth_Battery =
             new DEVPROPKEY("104ea319-6ee2-4701-bd47-8ddbf425bbe5", 2);
+        internal static readonly DEVPROPKEY DEVPKEY_Bluetooth_DeviceAddress =
+            new DEVPROPKEY("2bd67d8b-8beb-48d5-87e0-6cda3428040a", 1);
         internal static readonly DEVPROPKEY DEVPKEY_Bluetooth_ClassOfDevice =
             new DEVPROPKEY("2bd67d8b-8beb-48d5-87e0-6cda3428040a", 4);
 
@@ -737,16 +749,20 @@ namespace BtBatteryTray
             public bool IsBle;
             public bool IsClassic;
             public uint ClassOfDevice;
+            public ulong BluetoothAddress;
+            public bool IsPnpDisabled;
             public bool HasHidKeyboard;
             public bool HasHidMouse;
             public bool HasHidGamepad;
             public bool HasAudioProfile;
+            public List<string> RootInstanceIds;
             public List<string> NodeSummaries;
 
             public ContainerAggregate(Guid id)
             {
                 ContainerId = id;
                 BatteryPercent = -1;
+                RootInstanceIds = new List<string>();
                 NodeSummaries = new List<string>();
             }
         }
@@ -806,17 +822,19 @@ namespace BtBatteryTray
             {
                 ContainerAggregate agg = kv.Value;
                 string cleanName = ResolveName(agg);
-                bool isConnected = ResolveConnected(agg);
+                bool isConnected = !agg.IsPnpDisabled && ResolveConnected(agg);
                 DeviceCategory category = ResolveCategory(agg, cleanName);
                 string transport = agg.IsBle ? "BLE" : (agg.IsClassic ? "Classic" : "BT");
 
                 diag.AppendLine(string.Format(
                     CultureInfo.InvariantCulture,
-                    "[{0}] Name=\"{1}\" Battery={2} Connected={3} Category={4} Transport={5} CoD=0x{6:X}",
+                    "[{0}] Name=\"{1}\" Battery={2} Connected={3} Disabled={4} Addr=0x{5:X12} Category={6} Transport={7} CoD=0x{8:X}",
                     agg.ContainerId,
                     cleanName,
                     agg.HasBattery ? (agg.BatteryPercent.ToString(CultureInfo.InvariantCulture) + "%") : "N/A",
                     isConnected ? "Yes" : "No",
+                    agg.IsPnpDisabled ? "Yes" : "No",
+                    agg.BluetoothAddress,
                     category,
                     transport,
                     agg.ClassOfDevice));
@@ -836,6 +854,9 @@ namespace BtBatteryTray
                 info.Category = category;
                 info.Transport = transport;
                 info.LastUpdated = now;
+                info.BluetoothAddress = agg.BluetoothAddress;
+                info.IsPnpDisabled = agg.IsPnpDisabled;
+                info.RootInstanceIds = new List<string>(agg.RootInstanceIds);
                 info.InstanceSummary = string.Join("; ", agg.NodeSummaries.ToArray());
                 results.Add(info);
             }
@@ -884,12 +905,14 @@ namespace BtBatteryTray
                     string friendlyName = GetStringProperty(hDevInfo, ref devData, NativeMethods.DEVPKEY_Device_FriendlyName);
                     string deviceDesc = GetStringProperty(hDevInfo, ref devData, NativeMethods.DEVPKEY_Device_DeviceDesc);
                     string service = GetStringProperty(hDevInfo, ref devData, NativeMethods.DEVPKEY_Device_Service);
+                    string btAddrStr = GetStringProperty(hDevInfo, ref devData, NativeMethods.DEVPKEY_Bluetooth_DeviceAddress);
 
                     bool isRootDevNode = IsRootDeviceNode(instanceId);
                     bool hasConnectedProp;
                     bool isNodeConnected = TryGetBoolProperty(hDevInfo, ref devData, NativeMethods.DEVPKEY_Device_IsConnected, out hasConnectedProp);
 
-                    bool isNodeStarted = IsDevNodeStarted(devData.DevInst);
+                    bool isNodeDisabled;
+                    bool isNodeStarted = GetDevNodeState(devData.DevInst, out isNodeDisabled);
 
                     int batteryValue;
                     bool hasBattery = TryGetBatteryProperty(hDevInfo, ref devData, out batteryValue);
@@ -912,8 +935,22 @@ namespace BtBatteryTray
                         agg.ClassOfDevice = cod;
                     }
 
+                    if (agg.BluetoothAddress == 0)
+                    {
+                        ulong parsedAddr = ParseBluetoothAddress(btAddrStr, instanceId);
+                        if (parsedAddr != 0) agg.BluetoothAddress = parsedAddr;
+                    }
+
                     if (isRootDevNode)
                     {
+                        if (!string.IsNullOrEmpty(instanceId) && !agg.RootInstanceIds.Contains(instanceId))
+                        {
+                            agg.RootInstanceIds.Add(instanceId);
+                        }
+                        if (isNodeDisabled)
+                        {
+                            agg.IsPnpDisabled = true;
+                        }
                         if (!string.IsNullOrEmpty(friendlyName) && !IsGenericName(friendlyName))
                         {
                             if (string.IsNullOrEmpty(agg.RootDevName))
@@ -977,12 +1014,13 @@ namespace BtBatteryTray
                     {
                         agg.NodeSummaries.Add(string.Format(
                             CultureInfo.InvariantCulture,
-                            "{0} | Name=\"{1}\" | Bat={2} | Conn={3} | Started={4}",
+                            "{0} | Name=\"{1}\" | Bat={2} | Conn={3} | Started={4} | Disabled={5}",
                             instanceId,
                             string.IsNullOrEmpty(friendlyName) ? deviceDesc : friendlyName,
                             hasBattery ? batteryValue.ToString(CultureInfo.InvariantCulture) : "-",
                             hasConnectedProp ? (isNodeConnected ? "T" : "F") : "-",
-                            isNodeStarted ? "T" : "F"));
+                            isNodeStarted ? "T" : "F",
+                            isNodeDisabled ? "T" : "F"));
                     }
                 }
             }
@@ -1192,13 +1230,43 @@ namespace BtBatteryTray
             return false;
         }
 
-        private static bool IsDevNodeStarted(uint devInst)
+        private static bool GetDevNodeState(uint devInst, out bool isDisabled)
         {
+            isDisabled = false;
             uint status;
             uint problem;
             uint cr = NativeMethods.CM_Get_DevNode_Status(out status, out problem, devInst, 0);
             if (cr != 0) return false;
+            isDisabled = (problem == NativeMethods.CM_PROB_DISABLED);
             return (status & NativeMethods.DN_STARTED) != 0;
+        }
+
+        private static ulong ParseBluetoothAddress(string btAddrProp, string instanceId)
+        {
+            ulong parsed;
+            if (!string.IsNullOrEmpty(btAddrProp))
+            {
+                string cleaned = btAddrProp.Replace(":", "").Replace("-", "").Trim();
+                if (cleaned.Length == 12 && ulong.TryParse(cleaned, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out parsed) && parsed != 0)
+                {
+                    return parsed;
+                }
+            }
+
+            if (!string.IsNullOrEmpty(instanceId))
+            {
+                string upper = instanceId.ToUpperInvariant();
+                int idx = upper.IndexOf("DEV_", StringComparison.Ordinal);
+                if (idx >= 0 && idx + 16 <= upper.Length)
+                {
+                    string hex = upper.Substring(idx + 4, 12);
+                    if (ulong.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out parsed) && parsed != 0)
+                    {
+                        return parsed;
+                    }
+                }
+            }
+            return 0;
         }
 
         private static string GetInstanceId(IntPtr hDevInfo, ref NativeMethods.SP_DEVINFO_DATA devData)
@@ -1301,6 +1369,605 @@ namespace BtBatteryTray
             if (raw < 0 || raw > 100) return false;
             percent = raw;
             return true;
+        }
+    }
+
+    internal static class BluetoothConnectionManager
+    {
+        // Tier 1: Windows Bluetooth Audio kernel-streaming control (zero admin, same mechanism as Windows Settings)
+        private const int DEVICE_STATEMASK_ALL = 0xF;
+        private const int eAll = 2;
+        private const int CLSCTX_ALL = 0x17;
+        private const int KSPROPERTY_ONESHOT_RECONNECT = 0;
+        private const int KSPROPERTY_ONESHOT_DISCONNECT = 1;
+        private const int KSPROPERTY_TYPE_GET = 1;
+
+        private static readonly Guid KSPROPSETID_BtAudio = new Guid("7FA06C40-B8F6-4C7E-8556-E8C33A12E54D");
+        private static readonly PROPERTYKEY PKEY_Device_ContainerId =
+            new PROPERTYKEY(new Guid("8c7ed206-3f8a-4827-b3ab-ae9e1faefc6c"), 2);
+        private static readonly PROPERTYKEY PKEY_DeviceInterface_FriendlyName =
+            new PROPERTYKEY(new Guid("026e516e-b814-414b-83cd-856d6fef4822"), 2);
+
+        // Tier 2: Classic Bluetooth Win32 service control (bthprops.cpl)
+        private const uint BLUETOOTH_SERVICE_DISABLE = 0x00000000;
+        private const uint BLUETOOTH_SERVICE_ENABLE = 0x00000001;
+
+        private static readonly object _serviceLock = new object();
+        private static readonly Dictionary<Guid, Guid[]> _disabledServicesByContainer = new Dictionary<Guid, Guid[]>();
+
+        public sealed class ToggleResult
+        {
+            public bool Success;
+            public string Message;
+        }
+
+        public static ToggleResult ToggleDevice(BluetoothDeviceInfo device, bool connect)
+        {
+            ToggleResult result = new ToggleResult();
+            if (device == null)
+            {
+                result.Success = false;
+                result.Message = "Device not found.";
+                return result;
+            }
+
+            if (connect)
+            {
+                // If previously disabled via PnP (BLE keyboard/mouse), re-enable PnP root node first
+                if (device.IsPnpDisabled && device.RootInstanceIds != null && device.RootInstanceIds.Count > 0)
+                {
+                    if (SetPnpDeviceEnabled(device.RootInstanceIds, true))
+                    {
+                        result.Success = true;
+                        result.Message = "Reconnecting " + device.Name + "...";
+                        return result;
+                    }
+                }
+
+                // If Classic services were previously disabled by us, re-enable them
+                Guid[] savedServices = null;
+                lock (_serviceLock)
+                {
+                    _disabledServicesByContainer.TryGetValue(device.ContainerId, out savedServices);
+                }
+                if (savedServices != null && savedServices.Length > 0 && device.BluetoothAddress != 0)
+                {
+                    if (SetClassicServicesState(device.ContainerId, device.BluetoothAddress, true, savedServices))
+                    {
+                        result.Success = true;
+                        result.Message = "Reconnecting " + device.Name + "...";
+                        return result;
+                    }
+                }
+
+                // Tier 1: Bluetooth Audio one-shot reconnect (earbuds / headphones / speakers - no admin required)
+                if (SendAudioOneShot(device.ContainerId, device.Name, KSPROPERTY_ONESHOT_RECONNECT))
+                {
+                    result.Success = true;
+                    result.Message = "Connecting " + device.Name + "...";
+                    return result;
+                }
+
+                // Tier 2: Classic Bluetooth service cycle (off-then-on triggers immediate Windows reconnect)
+                if (device.BluetoothAddress != 0 && SetClassicServicesState(device.ContainerId, device.BluetoothAddress, true, null))
+                {
+                    result.Success = true;
+                    result.Message = "Connecting " + device.Name + "...";
+                    return result;
+                }
+
+                // Tier 3: PnP enable fallback for BLE peripherals (keyboards / mice)
+                if (device.RootInstanceIds != null && device.RootInstanceIds.Count > 0)
+                {
+                    if (SetPnpDeviceEnabled(device.RootInstanceIds, true))
+                    {
+                        result.Success = true;
+                        result.Message = "Enabled " + device.Name + ".";
+                        return result;
+                    }
+                }
+
+                result.Success = false;
+                result.Message = "Could not reconnect " + device.Name + ". Make sure it is powered on.";
+                return result;
+            }
+            else
+            {
+                // Tier 1: Bluetooth Audio one-shot disconnect (cleanest for earbuds/headphones - keeps drivers intact)
+                if (SendAudioOneShot(device.ContainerId, device.Name, KSPROPERTY_ONESHOT_DISCONNECT))
+                {
+                    result.Success = true;
+                    result.Message = "Disconnected " + device.Name + ".";
+                    return result;
+                }
+
+                // Tier 2: Classic Bluetooth service disable (Classic keyboards / mice / controllers)
+                if (device.BluetoothAddress != 0 && SetClassicServicesState(device.ContainerId, device.BluetoothAddress, false, null))
+                {
+                    result.Success = true;
+                    result.Message = "Disconnected " + device.Name + ".";
+                    return result;
+                }
+
+                // Tier 3: BLE keyboard / mouse PnP disable (prompts UAC once if needed, cleanly disconnects BLE)
+                if (device.RootInstanceIds != null && device.RootInstanceIds.Count > 0)
+                {
+                    if (SetPnpDeviceEnabled(device.RootInstanceIds, false))
+                    {
+                        result.Success = true;
+                        result.Message = "Disconnected " + device.Name + ".";
+                        return result;
+                    }
+                }
+
+                result.Success = false;
+                result.Message = "Could not disconnect " + device.Name + ".";
+                return result;
+            }
+        }
+
+        private static bool SendAudioOneShot(Guid containerId, string deviceName, int ksPropertyId)
+        {
+            bool accepted = false;
+            List<IMMDevice> endpoints = FindAudioEndpoints(containerId, deviceName);
+            for (int i = 0; i < endpoints.Count; i++)
+            {
+                IMMDevice endpoint = endpoints[i];
+                try
+                {
+                    IKsControl control = GetKsControl(endpoint);
+                    if (control == null) continue;
+                    try
+                    {
+                        KSPROPERTY prop = new KSPROPERTY();
+                        prop.Set = KSPROPSETID_BtAudio;
+                        prop.Id = ksPropertyId;
+                        prop.Flags = KSPROPERTY_TYPE_GET;
+                        int bytesReturned;
+                        int hr = control.KsProperty(ref prop, Marshal.SizeOf(typeof(KSPROPERTY)), IntPtr.Zero, 0, out bytesReturned);
+                        if (hr >= 0)
+                        {
+                            accepted = true;
+                        }
+                    }
+                    finally
+                    {
+                        Marshal.ReleaseComObject(control);
+                    }
+                }
+                catch
+                {
+                    // Endpoint may not support KSPROPSETID_BtAudio; continue checking siblings
+                }
+                finally
+                {
+                    Marshal.ReleaseComObject(endpoint);
+                }
+            }
+            return accepted;
+        }
+
+        private static List<IMMDevice> FindAudioEndpoints(Guid containerId, string deviceName)
+        {
+            List<IMMDevice> matches = new List<IMMDevice>();
+            IMMDeviceEnumerator enumerator = null;
+            IMMDeviceCollection collection = null;
+            try
+            {
+                enumerator = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+                if (enumerator.EnumAudioEndpoints(eAll, DEVICE_STATEMASK_ALL, out collection) < 0 || collection == null)
+                {
+                    return matches;
+                }
+                int count;
+                if (collection.GetCount(out count) < 0) return matches;
+
+                for (int i = 0; i < count; i++)
+                {
+                    IMMDevice dev;
+                    if (collection.Item(i, out dev) < 0 || dev == null) continue;
+                    if (EndpointMatches(dev, containerId, deviceName))
+                    {
+                        matches.Add(dev);
+                    }
+                    else
+                    {
+                        Marshal.ReleaseComObject(dev);
+                    }
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                if (collection != null) Marshal.ReleaseComObject(collection);
+                if (enumerator != null) Marshal.ReleaseComObject(enumerator);
+            }
+            return matches;
+        }
+
+        private static bool EndpointMatches(IMMDevice device, Guid containerId, string deviceName)
+        {
+            IPropertyStore store;
+            if (device.OpenPropertyStore(0, out store) < 0 || store == null) return false;
+            try
+            {
+                if (containerId != Guid.Empty)
+                {
+                    Guid epContainer;
+                    if (TryReadStoreGuid(store, PKEY_Device_ContainerId, out epContainer))
+                    {
+                        return epContainer == containerId;
+                    }
+                }
+                if (!string.IsNullOrEmpty(deviceName))
+                {
+                    string friendly = ReadStoreString(store, PKEY_DeviceInterface_FriendlyName);
+                    if (!string.IsNullOrEmpty(friendly) &&
+                        friendly.IndexOf(deviceName, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            finally
+            {
+                Marshal.ReleaseComObject(store);
+            }
+        }
+
+        private static bool TryReadStoreGuid(IPropertyStore store, PROPERTYKEY key, out Guid value)
+        {
+            value = Guid.Empty;
+            PROPVARIANT pv = new PROPVARIANT();
+            try
+            {
+                const ushort VT_CLSID = 72;
+                if (store.GetValue(ref key, out pv) < 0 || pv.vt != VT_CLSID || pv.pointer == IntPtr.Zero)
+                {
+                    return false;
+                }
+                value = (Guid)Marshal.PtrToStructure(pv.pointer, typeof(Guid));
+                return true;
+            }
+            finally
+            {
+                PropVariantClear(ref pv);
+            }
+        }
+
+        private static string ReadStoreString(IPropertyStore store, PROPERTYKEY key)
+        {
+            PROPVARIANT pv = new PROPVARIANT();
+            try
+            {
+                const ushort VT_LPWSTR = 31;
+                if (store.GetValue(ref key, out pv) < 0 || pv.vt != VT_LPWSTR || pv.pointer == IntPtr.Zero)
+                {
+                    return null;
+                }
+                return Marshal.PtrToStringUni(pv.pointer);
+            }
+            finally
+            {
+                PropVariantClear(ref pv);
+            }
+        }
+
+        private static IKsControl GetKsControl(IMMDevice endpoint)
+        {
+            IMMDeviceEnumerator enumerator = null;
+            IDeviceTopology topology = null;
+            IConnector connector = null;
+            IMMDevice filter = null;
+            try
+            {
+                Guid topoIid = typeof(IDeviceTopology).GUID;
+                object topoObj;
+                endpoint.Activate(ref topoIid, CLSCTX_ALL, IntPtr.Zero, out topoObj);
+                topology = topoObj as IDeviceTopology;
+                if (topology == null) return null;
+
+                topology.GetConnector(0, out connector);
+                if (connector == null) return null;
+
+                string filterId;
+                connector.GetDeviceIdConnectedTo(out filterId);
+                if (string.IsNullOrEmpty(filterId)) return null;
+
+                enumerator = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+                if (enumerator.GetDevice(filterId, out filter) < 0 || filter == null) return null;
+
+                Guid ksIid = typeof(IKsControl).GUID;
+                object ksObj;
+                filter.Activate(ref ksIid, CLSCTX_ALL, IntPtr.Zero, out ksObj);
+                return ksObj as IKsControl;
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                if (filter != null) Marshal.ReleaseComObject(filter);
+                if (enumerator != null) Marshal.ReleaseComObject(enumerator);
+                if (connector != null) Marshal.ReleaseComObject(connector);
+                if (topology != null) Marshal.ReleaseComObject(topology);
+            }
+        }
+
+        private static bool SetClassicServicesState(Guid containerId, ulong address, bool enable, Guid[] overrideServices)
+        {
+            IntPtr hRadio = IntPtr.Zero;
+            IntPtr hFind = IntPtr.Zero;
+            try
+            {
+                BLUETOOTH_FIND_RADIO_PARAMS radioParams = new BLUETOOTH_FIND_RADIO_PARAMS();
+                radioParams.dwSize = (uint)Marshal.SizeOf(typeof(BLUETOOTH_FIND_RADIO_PARAMS));
+                hFind = BluetoothFindFirstRadio(ref radioParams, out hRadio);
+                if (hFind == IntPtr.Zero || hRadio == IntPtr.Zero) return false;
+
+                BLUETOOTH_DEVICE_INFO_NATIVE devInfo = new BLUETOOTH_DEVICE_INFO_NATIVE();
+                devInfo.dwSize = (uint)Marshal.SizeOf(typeof(BLUETOOTH_DEVICE_INFO_NATIVE));
+                devInfo.Address = address;
+
+                if (BluetoothGetDeviceInfo(hRadio, ref devInfo) != 0)
+                {
+                    return false;
+                }
+
+                Guid[] services = overrideServices;
+                if (services == null || services.Length == 0)
+                {
+                    uint count = 32;
+                    Guid[] buf = new Guid[count];
+                    uint enumRes = BluetoothEnumerateInstalledServices(hRadio, ref devInfo, ref count, buf);
+                    if (enumRes != 0 || count == 0)
+                    {
+                        return false;
+                    }
+                    services = new Guid[count];
+                    Array.Copy(buf, services, (int)count);
+                }
+
+                bool anySuccess = false;
+                for (int i = 0; i < services.Length; i++)
+                {
+                    Guid svc = services[i];
+                    if (enable)
+                    {
+                        // Off-then-on ensures Windows re-initiates the connection cleanly
+                        BluetoothSetServiceState(hRadio, ref devInfo, ref svc, BLUETOOTH_SERVICE_DISABLE);
+                        uint r = BluetoothSetServiceState(hRadio, ref devInfo, ref svc, BLUETOOTH_SERVICE_ENABLE);
+                        if (r == 0) anySuccess = true;
+                    }
+                    else
+                    {
+                        uint r = BluetoothSetServiceState(hRadio, ref devInfo, ref svc, BLUETOOTH_SERVICE_DISABLE);
+                        if (r == 0) anySuccess = true;
+                    }
+                }
+
+                if (anySuccess)
+                {
+                    lock (_serviceLock)
+                    {
+                        if (enable)
+                        {
+                            _disabledServicesByContainer.Remove(containerId);
+                        }
+                        else
+                        {
+                            _disabledServicesByContainer[containerId] = services;
+                        }
+                    }
+                }
+
+                return anySuccess;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (hFind != IntPtr.Zero) BluetoothFindRadioClose(hFind);
+                if (hRadio != IntPtr.Zero) CloseHandle(hRadio);
+            }
+        }
+
+        private static bool SetPnpDeviceEnabled(List<string> instanceIds, bool enable)
+        {
+            if (instanceIds == null || instanceIds.Count == 0) return false;
+
+            try
+            {
+                string verbCmd = enable ? "Enable-PnpDevice" : "Disable-PnpDevice";
+                StringBuilder script = new StringBuilder();
+                script.Append("$ErrorActionPreference='SilentlyContinue'; ");
+                for (int i = 0; i < instanceIds.Count; i++)
+                {
+                    string safeId = instanceIds[i].Replace("'", "''");
+                    script.Append(verbCmd);
+                    script.Append(" -InstanceId '");
+                    script.Append(safeId);
+                    script.Append("' -Confirm:$false; ");
+                }
+
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = "powershell.exe";
+                psi.Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command \"" +
+                    script.ToString().Replace("\"", "\\\"") + "\"";
+                psi.UseShellExecute = true;
+                psi.Verb = "runas";
+                psi.WindowStyle = ProcessWindowStyle.Hidden;
+
+                using (Process p = Process.Start(psi))
+                {
+                    if (p == null) return false;
+                    p.WaitForExit(15000);
+                    return p.ExitCode == 0;
+                }
+            }
+            catch
+            {
+                // User cancelled UAC or PowerShell failed
+                return false;
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PROPERTYKEY
+        {
+            public Guid fmtid;
+            public int pid;
+
+            public PROPERTYKEY(Guid fmt, int id)
+            {
+                fmtid = fmt;
+                pid = id;
+            }
+        }
+
+        [StructLayout(LayoutKind.Explicit, Size = 24)]
+        private struct PROPVARIANT
+        {
+            [FieldOffset(0)] public ushort vt;
+            [FieldOffset(8)] public IntPtr pointer;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct KSPROPERTY
+        {
+            public Guid Set;
+            public int Id;
+            public int Flags;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct SYSTEMTIME
+        {
+            public ushort wYear;
+            public ushort wMonth;
+            public ushort wDayOfWeek;
+            public ushort wDay;
+            public ushort wHour;
+            public ushort wMinute;
+            public ushort wSecond;
+            public ushort wMilliseconds;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BLUETOOTH_FIND_RADIO_PARAMS
+        {
+            public uint dwSize;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        internal struct BLUETOOTH_DEVICE_INFO_NATIVE
+        {
+            public uint dwSize;
+            public ulong Address;
+            public uint ulClassofDevice;
+            public int fConnected;
+            public int fRemembered;
+            public int fAuthenticated;
+            public SYSTEMTIME stLastSeen;
+            public SYSTEMTIME stLastUsed;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 248)]
+            public string szName;
+        }
+
+        [DllImport("ole32.dll")]
+        private static extern int PropVariantClear(ref PROPVARIANT value);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("bthprops.cpl", SetLastError = true)]
+        private static extern IntPtr BluetoothFindFirstRadio(ref BLUETOOTH_FIND_RADIO_PARAMS pbtfrp, out IntPtr phRadio);
+
+        [DllImport("bthprops.cpl", SetLastError = true)]
+        private static extern bool BluetoothFindRadioClose(IntPtr hFind);
+
+        [DllImport("bthprops.cpl", SetLastError = true)]
+        private static extern uint BluetoothGetDeviceInfo(IntPtr hRadio, ref BLUETOOTH_DEVICE_INFO_NATIVE pbtdi);
+
+        [DllImport("bthprops.cpl", SetLastError = true)]
+        private static extern uint BluetoothEnumerateInstalledServices(
+            IntPtr hRadio,
+            ref BLUETOOTH_DEVICE_INFO_NATIVE pbtdi,
+            ref uint pcServiceInout,
+            [Out] Guid[] pGuidServices);
+
+        [DllImport("bthprops.cpl", ExactSpelling = true, SetLastError = true)]
+        private static extern uint BluetoothSetServiceState(
+            IntPtr hRadio,
+            ref BLUETOOTH_DEVICE_INFO_NATIVE pbtdi,
+            ref Guid pGuidService,
+            uint dwServiceFlags);
+
+        [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+        private class MMDeviceEnumerator
+        {
+        }
+
+        [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IMMDeviceEnumerator
+        {
+            [PreserveSig] int EnumAudioEndpoints(int dataFlow, int stateMask, out IMMDeviceCollection devices);
+            [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice device);
+            [PreserveSig] int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string id, out IMMDevice device);
+        }
+
+        [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IMMDeviceCollection
+        {
+            [PreserveSig] int GetCount(out int count);
+            [PreserveSig] int Item(int index, out IMMDevice device);
+        }
+
+        [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IMMDevice
+        {
+            void Activate(ref Guid iid, int clsCtx, IntPtr activationParams, [MarshalAs(UnmanagedType.IUnknown)] out object result);
+            [PreserveSig] int OpenPropertyStore(int access, out IPropertyStore store);
+        }
+
+        [ComImport, Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IPropertyStore
+        {
+            [PreserveSig] int GetCount(out int count);
+            [PreserveSig] int GetAt(int index, out PROPERTYKEY key);
+            [PreserveSig] int GetValue(ref PROPERTYKEY key, out PROPVARIANT value);
+        }
+
+        [ComImport, Guid("2A07407E-6497-4A18-9787-32F79BD0D98F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IDeviceTopology
+        {
+            void GetConnectorCount(out int count);
+            void GetConnector(int index, out IConnector connector);
+        }
+
+        [ComImport, Guid("9c2c4058-23f5-41de-877a-df3af236a09e"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IConnector
+        {
+            void GetConnectorType(out int type);
+            void GetDataFlow(out int flow);
+            void ConnectTo(IConnector other);
+            void Disconnect();
+            void IsConnected(out int connected);
+            void GetConnectedTo(out IConnector other);
+            void GetConnectorIdConnectedTo([MarshalAs(UnmanagedType.LPWStr)] out string id);
+            void GetDeviceIdConnectedTo([MarshalAs(UnmanagedType.LPWStr)] out string id);
+        }
+
+        [ComImport, Guid("28F54685-06FD-11D2-B27A-00A0C9223196"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IKsControl
+        {
+            [PreserveSig] int KsProperty(ref KSPROPERTY property, int propertyLength, IntPtr data, int dataLength, out int bytesReturned);
         }
     }
 
@@ -1597,24 +2264,40 @@ namespace BtBatteryTray
         }
     }
 
+    internal sealed class DeviceToggleEventArgs : EventArgs
+    {
+        public readonly BluetoothDeviceInfo Device;
+        public readonly bool Connect;
+
+        public DeviceToggleEventArgs(BluetoothDeviceInfo device, bool connect)
+        {
+            Device = device;
+            Connect = connect;
+        }
+    }
+
     internal sealed class BatteryFlyoutForm : Form
     {
         private List<BluetoothDeviceInfo> _devices;
         private AppSettings _settings;
         private DateTime _lastUpdated;
+        private Dictionary<Guid, string> _pendingStatus;
         private bool _isLight;
         private float _dpiScale;
         private int _hoveredRowIndex;
+        private int _hoveredToggleIndex;
         private bool _hoverMinimize;
         private bool _hoverMenu;
         private Rectangle _minimizeRect;
         private Rectangle _menuRect;
         private List<Rectangle> _rowRects;
+        private List<Rectangle> _toggleRects;
         private readonly ToolTip _toolTip;
         private string _activeTooltip;
 
         public event EventHandler RefreshRequested;
         public event EventHandler<Point> ContextMenuRequested;
+        public event EventHandler<DeviceToggleEventArgs> DeviceToggleRequested;
 
         public DateTime LastDeactivatedUtc { get; private set; }
 
@@ -1622,12 +2305,15 @@ namespace BtBatteryTray
         {
             _devices = new List<BluetoothDeviceInfo>();
             _settings = new AppSettings();
+            _pendingStatus = new Dictionary<Guid, string>();
             _rowRects = new List<Rectangle>();
+            _toggleRects = new List<Rectangle>();
             _hoveredRowIndex = -1;
+            _hoveredToggleIndex = -1;
             _dpiScale = 1.0f;
             _activeTooltip = string.Empty;
             _toolTip = new ToolTip();
-            _toolTip.InitialDelay = 300;
+            _toolTip.InitialDelay = 250;
             _toolTip.ReshowDelay = 100;
             LastDeactivatedUtc = DateTime.MinValue;
 
@@ -1640,7 +2326,7 @@ namespace BtBatteryTray
             Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
 
             RefreshDpiScale();
-            Width = S(356);
+            Width = S(392);
             Height = S(200);
 
             Deactivate += OnFormDeactivate;
@@ -1730,18 +2416,29 @@ namespace BtBatteryTray
             }
         }
 
-        public void UpdateData(List<BluetoothDeviceInfo> devices, AppSettings settings, DateTime lastUpdated)
+        public void UpdateData(
+            List<BluetoothDeviceInfo> devices,
+            AppSettings settings,
+            DateTime lastUpdated,
+            Dictionary<Guid, string> pendingStatus,
+            Dictionary<Guid, bool> pinnedVisible)
         {
             _isLight = ThemeHelper.IsAppsLightTheme();
             _settings = settings;
             _lastUpdated = lastUpdated;
+            _pendingStatus = pendingStatus != null
+                ? new Dictionary<Guid, string>(pendingStatus)
+                : new Dictionary<Guid, string>();
 
             List<BluetoothDeviceInfo> visible = new List<BluetoothDeviceInfo>();
             for (int i = 0; i < devices.Count; i++)
             {
-                if (devices[i].IsConnected || settings.ShowDisconnected)
+                BluetoothDeviceInfo d = devices[i];
+                bool isPinned = pinnedVisible != null && pinnedVisible.ContainsKey(d.ContainerId);
+                bool isBusy = _pendingStatus.ContainsKey(d.ContainerId);
+                if (d.IsConnected || settings.ShowDisconnected || isPinned || isBusy)
                 {
-                    visible.Add(devices[i]);
+                    visible.Add(d);
                 }
             }
             _devices = visible;
@@ -1785,7 +2482,7 @@ namespace BtBatteryTray
                 bodyH = (displayCount * rowH) + ((displayCount - 1) * rowGap) + (padY * 2);
             }
 
-            Width = S(356);
+            Width = S(392);
             Height = headerH + bodyH + footerH;
 
             int margin = S(12);
@@ -1832,13 +2529,6 @@ namespace BtBatteryTray
                 changed = true;
             }
 
-            string desiredTip = hmin ? "Minimize to tray" : string.Empty;
-            if (desiredTip != _activeTooltip)
-            {
-                _activeTooltip = desiredTip;
-                _toolTip.SetToolTip(this, desiredTip);
-            }
-
             int rowHover = -1;
             for (int i = 0; i < _rowRects.Count; i++)
             {
@@ -1854,7 +2544,50 @@ namespace BtBatteryTray
                 changed = true;
             }
 
-            Cursor = (hmin || hm) ? Cursors.Hand : Cursors.Default;
+            int toggleHover = -1;
+            for (int i = 0; i < _toggleRects.Count; i++)
+            {
+                Rectangle hit = Rectangle.Inflate(_toggleRects[i], S(4), S(4));
+                if (hit.Contains(e.Location))
+                {
+                    toggleHover = i;
+                    break;
+                }
+            }
+            if (toggleHover != _hoveredToggleIndex)
+            {
+                _hoveredToggleIndex = toggleHover;
+                changed = true;
+            }
+
+            string desiredTip = string.Empty;
+            if (hmin)
+            {
+                desiredTip = "Minimize to tray";
+            }
+            else if (toggleHover >= 0 && toggleHover < _devices.Count)
+            {
+                BluetoothDeviceInfo d = _devices[toggleHover];
+                string busyText;
+                if (_pendingStatus.TryGetValue(d.ContainerId, out busyText))
+                {
+                    desiredTip = busyText;
+                }
+                else
+                {
+                    desiredTip = d.IsConnected
+                        ? ("Disconnect " + d.Name)
+                        : ("Connect " + d.Name);
+                }
+            }
+
+            if (desiredTip != _activeTooltip)
+            {
+                _activeTooltip = desiredTip;
+                _toolTip.SetToolTip(this, desiredTip);
+            }
+
+            Cursor = (hmin || hm || toggleHover >= 0) ? Cursors.Hand : Cursors.Default;
             if (changed) Invalidate();
         }
 
@@ -1863,6 +2596,7 @@ namespace BtBatteryTray
             _hoverMinimize = false;
             _hoverMenu = false;
             _hoveredRowIndex = -1;
+            _hoveredToggleIndex = -1;
             if (_activeTooltip.Length > 0)
             {
                 _activeTooltip = string.Empty;
@@ -1880,12 +2614,33 @@ namespace BtBatteryTray
             {
                 LastDeactivatedUtc = DateTime.UtcNow;
                 Hide();
+                return;
             }
-            else if (_menuRect.Contains(e.Location))
+
+            if (_menuRect.Contains(e.Location))
             {
                 if (ContextMenuRequested != null)
                 {
                     ContextMenuRequested(this, PointToScreen(new Point(_menuRect.Left, _menuRect.Top)));
+                }
+                return;
+            }
+
+            for (int i = 0; i < _toggleRects.Count && i < _devices.Count; i++)
+            {
+                Rectangle hit = Rectangle.Inflate(_toggleRects[i], S(4), S(4));
+                if (hit.Contains(e.Location))
+                {
+                    BluetoothDeviceInfo dev = _devices[i];
+                    if (_pendingStatus.ContainsKey(dev.ContainerId))
+                    {
+                        return;
+                    }
+                    if (DeviceToggleRequested != null)
+                    {
+                        DeviceToggleRequested(this, new DeviceToggleEventArgs(dev, !dev.IsConnected));
+                    }
+                    return;
                 }
             }
         }
@@ -1948,6 +2703,7 @@ namespace BtBatteryTray
 
             // Body: Device cards or Empty state
             _rowRects.Clear();
+            _toggleRects.Clear();
             int y = headerH + S(10);
             int rowH = S(68);
             int rowGap = S(8);
@@ -1964,7 +2720,7 @@ namespace BtBatteryTray
                     if (y + rowH > footerTopLimit) break;
                     Rectangle rowRect = new Rectangle(S(14), y, Width - S(28), rowH);
                     _rowRects.Add(rowRect);
-                    DrawDeviceCard(
+                    Rectangle toggleRect = DrawDeviceCard(
                         g,
                         _devices[i],
                         rowRect,
@@ -1972,7 +2728,9 @@ namespace BtBatteryTray
                         border,
                         primaryText,
                         secondaryText,
-                        trackBg);
+                        trackBg,
+                        i == _hoveredToggleIndex);
+                    _toggleRects.Add(toggleRect);
                     y += rowH + rowGap;
                 }
             }
@@ -2039,7 +2797,7 @@ namespace BtBatteryTray
             }
         }
 
-        private void DrawDeviceCard(
+        private Rectangle DrawDeviceCard(
             Graphics g,
             BluetoothDeviceInfo dev,
             Rectangle rect,
@@ -2047,10 +2805,13 @@ namespace BtBatteryTray
             Color borderColor,
             Color primaryText,
             Color secondaryText,
-            Color trackBg)
+            Color trackBg,
+            bool toggleHovered)
         {
             Color accent = Palette.GetBatteryColor(dev.BatteryPercent, dev.IsConnected);
             bool isLow = dev.IsConnected && _settings.LowBatteryThreshold > 0 && dev.BatteryPercent <= _settings.LowBatteryThreshold;
+            string busyText;
+            bool isBusy = _pendingStatus.TryGetValue(dev.ContainerId, out busyText);
 
             using (GraphicsPath cardPath = DeviceIconPainter.CreateRoundedRect(rect, Sf(9f)))
             using (SolidBrush cardBrush = new SolidBrush(surfaceColor))
@@ -2070,16 +2831,24 @@ namespace BtBatteryTray
             RectangleF iconRect = new RectangleF(badgeRect.X + Sf(8f), badgeRect.Y + Sf(8f), Sf(22f), Sf(22f));
             DeviceIconPainter.DrawDeviceIcon(g, dev.Category, iconRect, accent);
 
-            // Device Name + Status line
+            // Fluent ON/OFF Toggle Switch on the far right
+            int toggleW = S(36);
+            int toggleH = S(20);
+            Rectangle toggleRect = new Rectangle(rect.Right - toggleW - S(12), rect.Y + S(14), toggleW, toggleH);
+            DrawToggleSwitch(g, toggleRect, dev.IsConnected, isBusy, toggleHovered);
+
+            // Device Name + Status line + Battery %
             float textLeft = rect.X + Sf(60f);
-            float pctWidth = Sf(62f);
-            float nameWidth = rect.Width - Sf(60f) - pctWidth - Sf(10f);
+            float pctWidth = Sf(50f);
+            float pctRight = toggleRect.Left - Sf(8f);
+            float nameWidth = pctRight - pctWidth - textLeft - Sf(4f);
+            if (nameWidth < Sf(60f)) nameWidth = Sf(60f);
 
             using (Font nameFont = new Font("Segoe UI Semibold", Sf(12.8f), FontStyle.Regular, GraphicsUnit.Pixel))
             using (Font subFont = new Font("Segoe UI", Sf(10.8f), FontStyle.Regular, GraphicsUnit.Pixel))
-            using (Font pctFont = new Font("Segoe UI", Sf(16.5f), FontStyle.Bold, GraphicsUnit.Pixel))
+            using (Font pctFont = new Font("Segoe UI", Sf(15.5f), FontStyle.Bold, GraphicsUnit.Pixel))
             using (SolidBrush nameBrush = new SolidBrush(dev.IsConnected ? primaryText : secondaryText))
-            using (SolidBrush subBrush = new SolidBrush(isLow ? Color.FromArgb(239, 68, 68) : secondaryText))
+            using (SolidBrush subBrush = new SolidBrush(isBusy ? Color.FromArgb(59, 130, 246) : (isLow ? Color.FromArgb(239, 68, 68) : secondaryText)))
             using (SolidBrush pctBrush = new SolidBrush(accent))
             using (StringFormat ellipsis = new StringFormat(StringFormatFlags.NoWrap))
             using (StringFormat rightAlign = new StringFormat(StringFormatFlags.NoWrap))
@@ -2089,25 +2858,29 @@ namespace BtBatteryTray
                 rightAlign.Alignment = StringAlignment.Far;
                 rightAlign.LineAlignment = StringAlignment.Center;
 
-                g.DrawString(dev.Name, nameFont, nameBrush, new RectangleF(textLeft, rect.Y + Sf(10f), nameWidth, Sf(20f)), ellipsis);
+                g.DrawString(dev.Name, nameFont, nameBrush, new RectangleF(textLeft, rect.Y + Sf(9f), nameWidth, Sf(20f)), ellipsis);
 
                 string statusLine;
-                if (!dev.IsConnected)
+                if (isBusy)
                 {
-                    statusLine = dev.GetCategoryLabel() + "  \u2022  Disconnected (last known)";
+                    statusLine = dev.GetCategoryLabel() + "  \u2022  " + busyText;
+                }
+                else if (!dev.IsConnected)
+                {
+                    statusLine = dev.GetCategoryLabel() + "  \u2022  Disconnected";
                 }
                 else if (isLow)
                 {
-                    statusLine = dev.GetCategoryLabel() + "  \u2022  Low battery \u2014 recharge soon";
+                    statusLine = dev.GetCategoryLabel() + "  \u2022  Low battery \u2014 recharge";
                 }
                 else
                 {
                     statusLine = dev.GetCategoryLabel() + "  \u2022  Connected";
                 }
-                g.DrawString(statusLine, subFont, subBrush, new RectangleF(textLeft, rect.Y + Sf(29f), nameWidth, Sf(16f)), ellipsis);
+                g.DrawString(statusLine, subFont, subBrush, new RectangleF(textLeft, rect.Y + Sf(29f), nameWidth + pctWidth, Sf(16f)), ellipsis);
 
                 string pctText = dev.BatteryPercent.ToString(CultureInfo.InvariantCulture) + "%";
-                g.DrawString(pctText, pctFont, pctBrush, new RectangleF(rect.Right - pctWidth - Sf(12f), rect.Y + Sf(10f), pctWidth, Sf(30f)), rightAlign);
+                g.DrawString(pctText, pctFont, pctBrush, new RectangleF(pctRight - pctWidth, rect.Y + Sf(10f), pctWidth, Sf(26f)), rightAlign);
             }
 
             // Smooth battery progress bar along bottom of card
@@ -2127,6 +2900,68 @@ namespace BtBatteryTray
                 {
                     g.FillPath(fb, fp);
                 }
+            }
+
+            return toggleRect;
+        }
+
+        private void DrawToggleSwitch(Graphics g, Rectangle rect, bool isOn, bool isBusy, bool hovered)
+        {
+            RectangleF pill = new RectangleF(rect.X, rect.Y, rect.Width, rect.Height);
+            float radius = rect.Height / 2f;
+
+            Color fillColor;
+            Color strokeColor;
+            Color thumbColor = Color.White;
+
+            if (isBusy)
+            {
+                fillColor = _isLight ? Color.FromArgb(147, 197, 253) : Color.FromArgb(59, 100, 165);
+                strokeColor = fillColor;
+            }
+            else if (isOn)
+            {
+                fillColor = hovered ? Color.FromArgb(59, 130, 246) : Color.FromArgb(37, 99, 235);
+                strokeColor = fillColor;
+            }
+            else
+            {
+                fillColor = _isLight
+                    ? (hovered ? Color.FromArgb(203, 213, 225) : Color.FromArgb(226, 232, 240))
+                    : (hovered ? Color.FromArgb(71, 80, 99) : Color.FromArgb(55, 62, 77));
+                strokeColor = _isLight
+                    ? Color.FromArgb(148, 163, 184)
+                    : Color.FromArgb(100, 112, 134);
+                thumbColor = _isLight ? Color.FromArgb(71, 85, 105) : Color.FromArgb(203, 213, 225);
+            }
+
+            using (GraphicsPath pillPath = DeviceIconPainter.CreateRoundedRect(pill, radius))
+            using (SolidBrush fillBrush = new SolidBrush(fillColor))
+            using (Pen strokePen = new Pen(strokeColor, 1f))
+            {
+                g.FillPath(fillBrush, pillPath);
+                g.DrawPath(strokePen, pillPath);
+            }
+
+            float thumbPad = Sf(3f);
+            float thumbD = rect.Height - (thumbPad * 2f);
+            float thumbX;
+            if (isBusy)
+            {
+                thumbX = rect.X + (rect.Width - thumbD) / 2f;
+            }
+            else if (isOn)
+            {
+                thumbX = rect.Right - thumbPad - thumbD;
+            }
+            else
+            {
+                thumbX = rect.X + thumbPad;
+            }
+
+            using (SolidBrush thumbBrush = new SolidBrush(thumbColor))
+            {
+                g.FillEllipse(thumbBrush, thumbX, rect.Y + thumbPad, thumbD, thumbD);
             }
         }
 
@@ -2222,6 +3057,10 @@ namespace BtBatteryTray
 
         // Per-device alert state: 0 = ok, 1 = warned at threshold, 2 = critical <= 10%
         private readonly Dictionary<Guid, int> _alertState;
+        private readonly Dictionary<Guid, string> _pendingToggleStatus;
+        private readonly Dictionary<Guid, bool> _pendingToggleTarget;
+        private readonly Dictionary<Guid, bool> _pinnedVisibleContainers;
+        private readonly Dictionary<Guid, BluetoothDeviceInfo> _cachedToggledDevices;
 
         private ToolStripMenuItem _showDisconnectedItem;
         private ToolStripMenuItem _startupItem;
@@ -2237,6 +3076,10 @@ namespace BtBatteryTray
             _lastUpdated = DateTime.MinValue;
             _currentHIcon = IntPtr.Zero;
             _alertState = new Dictionary<Guid, int>();
+            _pendingToggleStatus = new Dictionary<Guid, string>();
+            _pendingToggleTarget = new Dictionary<Guid, bool>();
+            _pinnedVisibleContainers = new Dictionary<Guid, bool>();
+            _cachedToggledDevices = new Dictionary<Guid, BluetoothDeviceInfo>();
             _thresholdItems = new Dictionary<int, ToolStripMenuItem>();
             _intervalItems = new Dictionary<int, ToolStripMenuItem>();
 
@@ -2252,6 +3095,7 @@ namespace BtBatteryTray
             _flyout = new BatteryFlyoutForm();
             _flyout.RefreshRequested += delegate { RefreshDevices(false); };
             _flyout.ContextMenuRequested += delegate(object s, Point pt) { _menu.Show(pt); };
+            _flyout.DeviceToggleRequested += OnDeviceToggleRequested;
 
             // Capture WinForms SynchronizationContext after control creation
             _uiContext = SynchronizationContext.Current;
@@ -2370,7 +3214,7 @@ namespace BtBatteryTray
                 _settings.ShowDisconnected = !_settings.ShowDisconnected;
                 _settings.Save();
                 _showDisconnectedItem.Checked = _settings.ShowDisconnected;
-                _flyout.UpdateData(_devices, _settings, _lastUpdated);
+                UpdateFlyout();
             };
             menu.Items.Add(_showDisconnectedItem);
 
@@ -2434,6 +3278,117 @@ namespace BtBatteryTray
             _showDisconnectedItem.Checked = _settings.ShowDisconnected;
             _startupItem.Checked = StartupHelper.IsEnabled();
             _autoUpdateItem.Checked = _settings.AutoUpdateEnabled;
+        }
+
+        private void OnDeviceToggleRequested(object sender, DeviceToggleEventArgs e)
+        {
+            if (e == null || e.Device == null) return;
+            BluetoothDeviceInfo dev = e.Device;
+            bool connect = e.Connect;
+            Guid cid = dev.ContainerId;
+
+            if (_pendingToggleStatus.ContainsKey(cid)) return;
+
+            // Keep toggled-off device cached & visible so user can always flip it back ON
+            _pinnedVisibleContainers[cid] = true;
+            _cachedToggledDevices[cid] = CloneDevice(dev);
+
+            _pendingToggleStatus[cid] = connect ? "Connecting..." : "Disconnecting...";
+            _pendingToggleTarget[cid] = connect;
+            UpdateFlyout();
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                BluetoothConnectionManager.ToggleResult res = BluetoothConnectionManager.ToggleDevice(dev, connect);
+
+                if (!res.Success)
+                {
+                    PostToUi(delegate
+                    {
+                        _pendingToggleStatus.Remove(cid);
+                        _pendingToggleTarget.Remove(cid);
+                        RefreshDevices(false);
+                        _notifyIcon.ShowBalloonTip(3500, "BT Battery Tray", res.Message, ToolTipIcon.Warning);
+                    });
+                    return;
+                }
+
+                // Multi-stage verification so UI updates as soon as Windows completes Bluetooth state transition
+                int[] delaysMs = new int[] { 1200, 1800, 2500 };
+                for (int step = 0; step < delaysMs.Length; step++)
+                {
+                    Thread.Sleep(delaysMs[step]);
+                    bool isLast = (step == delaysMs.Length - 1);
+                    bool done = false;
+                    ManualResetEventSlim wait = new ManualResetEventSlim(false);
+                    PostToUi(delegate
+                    {
+                        try
+                        {
+                            RefreshDevices(false);
+                            BluetoothDeviceInfo current = FindDeviceByContainer(cid);
+                            if (current != null && current.IsConnected == connect)
+                            {
+                                _pendingToggleStatus.Remove(cid);
+                                _pendingToggleTarget.Remove(cid);
+                                if (connect)
+                                {
+                                    _pinnedVisibleContainers.Remove(cid);
+                                    _cachedToggledDevices.Remove(cid);
+                                }
+                                UpdateFlyout();
+                                done = true;
+                            }
+                            else if (isLast)
+                            {
+                                _pendingToggleStatus.Remove(cid);
+                                _pendingToggleTarget.Remove(cid);
+                                UpdateFlyout();
+                            }
+                        }
+                        finally
+                        {
+                            wait.Set();
+                        }
+                    });
+                    wait.Wait(3000);
+                    wait.Dispose();
+                    if (done) break;
+                }
+            });
+        }
+
+        private static BluetoothDeviceInfo CloneDevice(BluetoothDeviceInfo src)
+        {
+            BluetoothDeviceInfo copy = new BluetoothDeviceInfo();
+            copy.ContainerId = src.ContainerId;
+            copy.Name = src.Name;
+            copy.BatteryPercent = src.BatteryPercent;
+            copy.IsConnected = src.IsConnected;
+            copy.Category = src.Category;
+            copy.Transport = src.Transport;
+            copy.LastUpdated = src.LastUpdated;
+            copy.InstanceSummary = src.InstanceSummary;
+            copy.BluetoothAddress = src.BluetoothAddress;
+            copy.IsPnpDisabled = src.IsPnpDisabled;
+            copy.RootInstanceIds = src.RootInstanceIds != null
+                ? new List<string>(src.RootInstanceIds)
+                : new List<string>();
+            return copy;
+        }
+
+        private BluetoothDeviceInfo FindDeviceByContainer(Guid cid)
+        {
+            for (int i = 0; i < _devices.Count; i++)
+            {
+                if (_devices[i].ContainerId == cid) return _devices[i];
+            }
+            return null;
+        }
+
+        private void UpdateFlyout()
+        {
+            _flyout.UpdateData(_devices, _settings, _lastUpdated, _pendingToggleStatus, _pinnedVisibleContainers);
         }
 
         private void TriggerUpdateCheck(bool userInitiated)
@@ -2533,13 +3488,13 @@ namespace BtBatteryTray
             if (e.Category == UserPreferenceCategory.General || e.Category == UserPreferenceCategory.Color)
             {
                 UpdateTrayVisuals();
-                _flyout.UpdateData(_devices, _settings, _lastUpdated);
+                UpdateFlyout();
             }
         }
 
         private void ShowFlyout()
         {
-            _flyout.UpdateData(_devices, _settings, _lastUpdated);
+            UpdateFlyout();
             _flyout.ShowNearTray();
         }
 
@@ -2548,12 +3503,43 @@ namespace BtBatteryTray
             try
             {
                 string diag;
-                _devices = BluetoothBatteryScanner.Scan(out diag);
+                List<BluetoothDeviceInfo> scanned = BluetoothBatteryScanner.Scan(out diag);
+
+                // Ensure any device the user toggled OFF remains available to toggle back ON
+                HashSet<Guid> present = new HashSet<Guid>();
+                for (int i = 0; i < scanned.Count; i++)
+                {
+                    BluetoothDeviceInfo d = scanned[i];
+                    present.Add(d.ContainerId);
+                    if (_cachedToggledDevices.ContainsKey(d.ContainerId))
+                    {
+                        // Refresh cached copy with live PnP data
+                        _cachedToggledDevices[d.ContainerId] = CloneDevice(d);
+                    }
+                    bool targetConn;
+                    if (_pendingToggleTarget.TryGetValue(d.ContainerId, out targetConn) && d.IsConnected == targetConn)
+                    {
+                        _pendingToggleStatus.Remove(d.ContainerId);
+                        _pendingToggleTarget.Remove(d.ContainerId);
+                    }
+                }
+
+                foreach (KeyValuePair<Guid, BluetoothDeviceInfo> kv in _cachedToggledDevices)
+                {
+                    if (!present.Contains(kv.Key))
+                    {
+                        BluetoothDeviceInfo fallback = CloneDevice(kv.Value);
+                        fallback.IsConnected = false;
+                        scanned.Add(fallback);
+                    }
+                }
+
+                _devices = scanned;
                 _lastDiagnosticReport = diag;
                 _lastUpdated = DateTime.Now;
 
                 UpdateTrayVisuals();
-                _flyout.UpdateData(_devices, _settings, _lastUpdated);
+                UpdateFlyout();
                 CheckLowBatteryAlerts(isInitialScan);
             }
             catch
