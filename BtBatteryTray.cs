@@ -21,7 +21,7 @@ namespace BtBatteryTray
 {
     internal static class Program
     {
-        internal const string AppVersion = "1.3.0";
+        internal const string AppVersion = "1.4.0";
         private const string MutexName = "Local\\BtBatteryTray_SingleInstance_v1";
         internal static uint ShowFlyoutMessage;
 
@@ -99,6 +99,11 @@ namespace BtBatteryTray
             RootInstanceIds = new List<string>();
         }
 
+        public bool IsAudioDevice()
+        {
+            return Category == DeviceCategory.Earbuds || Category == DeviceCategory.Headphones;
+        }
+
         public string GetShortLabel()
         {
             switch (Category)
@@ -136,6 +141,7 @@ namespace BtBatteryTray
         public int PollIntervalSeconds;
         public bool ShowDisconnected;
         public bool AutoUpdateEnabled;
+        public int AudioIdleDisconnectMinutes;
         public string WatchSourcePath;
 
         internal static string InstallDir
@@ -159,6 +165,7 @@ namespace BtBatteryTray
             PollIntervalSeconds = 30;
             ShowDisconnected = true;
             AutoUpdateEnabled = true;
+            AudioIdleDisconnectMinutes = 15;
             WatchSourcePath = string.Empty;
         }
 
@@ -187,6 +194,10 @@ namespace BtBatteryTray
                     else if (key == "PollIntervalSeconds" && int.TryParse(val, out intVal))
                     {
                         if (intVal >= 10 && intVal <= 600) settings.PollIntervalSeconds = intVal;
+                    }
+                    else if (key == "AudioIdleDisconnectMinutes" && int.TryParse(val, out intVal))
+                    {
+                        if (intVal >= 0 && intVal <= 180) settings.AudioIdleDisconnectMinutes = intVal;
                     }
                     else if (key == "ShowDisconnected" && bool.TryParse(val, out boolVal))
                     {
@@ -221,6 +232,7 @@ namespace BtBatteryTray
                 sb.AppendLine("# BT Battery Tray Settings");
                 sb.AppendLine("LowBatteryThreshold=" + LowBatteryThreshold.ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("PollIntervalSeconds=" + PollIntervalSeconds.ToString(CultureInfo.InvariantCulture));
+                sb.AppendLine("AudioIdleDisconnectMinutes=" + AudioIdleDisconnectMinutes.ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("ShowDisconnected=" + (ShowDisconnected ? "true" : "false"));
                 sb.AppendLine("AutoUpdateEnabled=" + (AutoUpdateEnabled ? "true" : "false"));
                 if (!string.IsNullOrEmpty(WatchSourcePath))
@@ -1403,6 +1415,11 @@ namespace BtBatteryTray
 
         public static ToggleResult ToggleDevice(BluetoothDeviceInfo device, bool connect)
         {
+            return ToggleDevice(device, connect, true);
+        }
+
+        public static ToggleResult ToggleDevice(BluetoothDeviceInfo device, bool connect, bool allowElevation)
+        {
             ToggleResult result = new ToggleResult();
             if (device == null)
             {
@@ -1414,7 +1431,7 @@ namespace BtBatteryTray
             if (connect)
             {
                 // If previously disabled via PnP (BLE keyboard/mouse), re-enable PnP root node first
-                if (device.IsPnpDisabled && device.RootInstanceIds != null && device.RootInstanceIds.Count > 0)
+                if (allowElevation && device.IsPnpDisabled && device.RootInstanceIds != null && device.RootInstanceIds.Count > 0)
                 {
                     if (SetPnpDeviceEnabled(device.RootInstanceIds, true))
                     {
@@ -1457,7 +1474,7 @@ namespace BtBatteryTray
                 }
 
                 // Tier 3: PnP enable fallback for BLE peripherals (keyboards / mice)
-                if (device.RootInstanceIds != null && device.RootInstanceIds.Count > 0)
+                if (allowElevation && device.RootInstanceIds != null && device.RootInstanceIds.Count > 0)
                 {
                     if (SetPnpDeviceEnabled(device.RootInstanceIds, true))
                     {
@@ -1490,7 +1507,7 @@ namespace BtBatteryTray
                 }
 
                 // Tier 3: BLE keyboard / mouse PnP disable (prompts UAC once if needed, cleanly disconnects BLE)
-                if (device.RootInstanceIds != null && device.RootInstanceIds.Count > 0)
+                if (allowElevation && device.RootInstanceIds != null && device.RootInstanceIds.Count > 0)
                 {
                     if (SetPnpDeviceEnabled(device.RootInstanceIds, false))
                     {
@@ -1506,10 +1523,64 @@ namespace BtBatteryTray
             }
         }
 
+        private const int DEVICE_STATE_ACTIVE = 0x1;
+        private const int eRender = 0;
+        private const int eCapture = 1;
+
+        public static bool HasActiveAudio(Guid containerId, string deviceName)
+        {
+            if (HasPeakAbove(containerId, deviceName, eRender, 0.0005f)) return true;
+            if (HasPeakAbove(containerId, deviceName, eCapture, 0.01f)) return true;
+            return false;
+        }
+
+        private static bool HasPeakAbove(Guid containerId, string deviceName, int dataFlow, float threshold)
+        {
+            List<IMMDevice> endpoints = FindAudioEndpoints(containerId, deviceName, dataFlow, DEVICE_STATE_ACTIVE);
+            bool active = false;
+            for (int i = 0; i < endpoints.Count; i++)
+            {
+                IMMDevice ep = endpoints[i];
+                try
+                {
+                    if (!active)
+                    {
+                        Guid meterIid = typeof(IAudioMeterInformation).GUID;
+                        object meterObj;
+                        ep.Activate(ref meterIid, CLSCTX_ALL, IntPtr.Zero, out meterObj);
+                        IAudioMeterInformation meter = meterObj as IAudioMeterInformation;
+                        if (meter != null)
+                        {
+                            try
+                            {
+                                float peak;
+                                if (meter.GetPeakValue(out peak) >= 0 && peak > threshold)
+                                {
+                                    active = true;
+                                }
+                            }
+                            finally
+                            {
+                                Marshal.ReleaseComObject(meter);
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                }
+                finally
+                {
+                    Marshal.ReleaseComObject(ep);
+                }
+            }
+            return active;
+        }
+
         private static bool SendAudioOneShot(Guid containerId, string deviceName, int ksPropertyId)
         {
             bool accepted = false;
-            List<IMMDevice> endpoints = FindAudioEndpoints(containerId, deviceName);
+            List<IMMDevice> endpoints = FindAudioEndpoints(containerId, deviceName, eAll, DEVICE_STATEMASK_ALL);
             for (int i = 0; i < endpoints.Count; i++)
             {
                 IMMDevice endpoint = endpoints[i];
@@ -1547,7 +1618,7 @@ namespace BtBatteryTray
             return accepted;
         }
 
-        private static List<IMMDevice> FindAudioEndpoints(Guid containerId, string deviceName)
+        private static List<IMMDevice> FindAudioEndpoints(Guid containerId, string deviceName, int dataFlow, int stateMask)
         {
             List<IMMDevice> matches = new List<IMMDevice>();
             IMMDeviceEnumerator enumerator = null;
@@ -1555,7 +1626,7 @@ namespace BtBatteryTray
             try
             {
                 enumerator = (IMMDeviceEnumerator)new MMDeviceEnumerator();
-                if (enumerator.EnumAudioEndpoints(eAll, DEVICE_STATEMASK_ALL, out collection) < 0 || collection == null)
+                if (enumerator.EnumAudioEndpoints(dataFlow, stateMask, out collection) < 0 || collection == null)
                 {
                     return matches;
                 }
@@ -1969,6 +2040,12 @@ namespace BtBatteryTray
         {
             [PreserveSig] int KsProperty(ref KSPROPERTY property, int propertyLength, IntPtr data, int dataLength, out int bytesReturned);
         }
+
+        [ComImport, Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IAudioMeterInformation
+        {
+            [PreserveSig] int GetPeakValue(out float pfPeak);
+        }
     }
 
     internal static class Palette
@@ -2282,6 +2359,7 @@ namespace BtBatteryTray
         private AppSettings _settings;
         private DateTime _lastUpdated;
         private Dictionary<Guid, string> _pendingStatus;
+        private Dictionary<Guid, int> _idleMinutesByContainer;
         private bool _isLight;
         private float _dpiScale;
         private int _hoveredRowIndex;
@@ -2306,6 +2384,7 @@ namespace BtBatteryTray
             _devices = new List<BluetoothDeviceInfo>();
             _settings = new AppSettings();
             _pendingStatus = new Dictionary<Guid, string>();
+            _idleMinutesByContainer = new Dictionary<Guid, int>();
             _rowRects = new List<Rectangle>();
             _toggleRects = new List<Rectangle>();
             _hoveredRowIndex = -1;
@@ -2421,7 +2500,8 @@ namespace BtBatteryTray
             AppSettings settings,
             DateTime lastUpdated,
             Dictionary<Guid, string> pendingStatus,
-            Dictionary<Guid, bool> pinnedVisible)
+            Dictionary<Guid, bool> pinnedVisible,
+            Dictionary<Guid, int> idleMinutes)
         {
             _isLight = ThemeHelper.IsAppsLightTheme();
             _settings = settings;
@@ -2429,6 +2509,9 @@ namespace BtBatteryTray
             _pendingStatus = pendingStatus != null
                 ? new Dictionary<Guid, string>(pendingStatus)
                 : new Dictionary<Guid, string>();
+            _idleMinutesByContainer = idleMinutes != null
+                ? new Dictionary<Guid, int>(idleMinutes)
+                : new Dictionary<Guid, int>();
 
             List<BluetoothDeviceInfo> visible = new List<BluetoothDeviceInfo>();
             for (int i = 0; i < devices.Count; i++)
@@ -2875,7 +2958,22 @@ namespace BtBatteryTray
                 }
                 else
                 {
-                    statusLine = dev.GetCategoryLabel() + "  \u2022  Connected";
+                    int idleMins;
+                    if (_settings.AudioIdleDisconnectMinutes > 0
+                        && dev.IsAudioDevice()
+                        && _idleMinutesByContainer.TryGetValue(dev.ContainerId, out idleMins)
+                        && idleMins >= 1)
+                    {
+                        statusLine = dev.GetCategoryLabel() + string.Format(
+                            CultureInfo.InvariantCulture,
+                            "  \u2022  Idle {0}m (off at {1}m)",
+                            idleMins,
+                            _settings.AudioIdleDisconnectMinutes);
+                    }
+                    else
+                    {
+                        statusLine = dev.GetCategoryLabel() + "  \u2022  Connected";
+                    }
                 }
                 g.DrawString(statusLine, subFont, subBrush, new RectangleF(textLeft, rect.Y + Sf(29f), nameWidth + pctWidth, Sf(16f)), ellipsis);
 
@@ -3047,6 +3145,7 @@ namespace BtBatteryTray
         private readonly System.Windows.Forms.Timer _pollTimer;
         private readonly System.Windows.Forms.Timer _debounceTimer;
         private readonly System.Windows.Forms.Timer _updateTimer;
+        private readonly System.Windows.Forms.Timer _audioActivityTimer;
         private readonly SynchronizationContext _uiContext;
 
         private List<BluetoothDeviceInfo> _devices;
@@ -3054,6 +3153,8 @@ namespace BtBatteryTray
         private DateTime _lastUpdated;
         private IntPtr _currentHIcon;
         private Icon _currentIcon;
+        private int _audioCheckInFlight;
+        private bool _isDisposed;
 
         // Per-device alert state: 0 = ok, 1 = warned at threshold, 2 = critical <= 10%
         private readonly Dictionary<Guid, int> _alertState;
@@ -3061,11 +3162,13 @@ namespace BtBatteryTray
         private readonly Dictionary<Guid, bool> _pendingToggleTarget;
         private readonly Dictionary<Guid, bool> _pinnedVisibleContainers;
         private readonly Dictionary<Guid, BluetoothDeviceInfo> _cachedToggledDevices;
+        private readonly Dictionary<Guid, DateTime> _lastAudioActivityUtc;
 
         private ToolStripMenuItem _showDisconnectedItem;
         private ToolStripMenuItem _startupItem;
         private ToolStripMenuItem _autoUpdateItem;
         private readonly Dictionary<int, ToolStripMenuItem> _thresholdItems;
+        private readonly Dictionary<int, ToolStripMenuItem> _audioIdleItems;
         private readonly Dictionary<int, ToolStripMenuItem> _intervalItems;
 
         public TrayAppContext(bool showOnStart, bool justUpdated)
@@ -3075,12 +3178,16 @@ namespace BtBatteryTray
             _lastDiagnosticReport = string.Empty;
             _lastUpdated = DateTime.MinValue;
             _currentHIcon = IntPtr.Zero;
+            _audioCheckInFlight = 0;
+            _isDisposed = false;
             _alertState = new Dictionary<Guid, int>();
             _pendingToggleStatus = new Dictionary<Guid, string>();
             _pendingToggleTarget = new Dictionary<Guid, bool>();
             _pinnedVisibleContainers = new Dictionary<Guid, bool>();
             _cachedToggledDevices = new Dictionary<Guid, BluetoothDeviceInfo>();
+            _lastAudioActivityUtc = new Dictionary<Guid, DateTime>();
             _thresholdItems = new Dictionary<int, ToolStripMenuItem>();
+            _audioIdleItems = new Dictionary<int, ToolStripMenuItem>();
             _intervalItems = new Dictionary<int, ToolStripMenuItem>();
 
             _menu = BuildContextMenu();
@@ -3117,6 +3224,12 @@ namespace BtBatteryTray
                 RefreshDevices(false);
             };
 
+            // Audio idle battery-saver monitor: checks active audio/mic every 5 seconds
+            _audioActivityTimer = new System.Windows.Forms.Timer();
+            _audioActivityTimer.Interval = 5000;
+            _audioActivityTimer.Tick += delegate { CheckAudioIdleDevices(); };
+            _audioActivityTimer.Start();
+
             // Auto-update timer: first check 8s after launch, then every 5 minutes
             _updateTimer = new System.Windows.Forms.Timer();
             _updateTimer.Interval = 8000;
@@ -3131,6 +3244,7 @@ namespace BtBatteryTray
             _updateTimer.Start();
 
             SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
 
             // Initial scan immediately
             RefreshDevices(true);
@@ -3185,6 +3299,30 @@ namespace BtBatteryTray
                 alertMenu.DropDownItems.Add(item);
             }
             menu.Items.Add(alertMenu);
+
+            // Earbuds / Headphones auto-disconnect on audio inactivity
+            ToolStripMenuItem audioIdleMenu = new ToolStripMenuItem("Earbuds Auto-Disconnect");
+            int[] idleOptions = new int[] { 5, 10, 15, 30, 60, 0 };
+            for (int i = 0; i < idleOptions.Length; i++)
+            {
+                int val = idleOptions[i];
+                string label = val == 0
+                    ? "Off"
+                    : string.Format(CultureInfo.InvariantCulture, "After {0} minutes idle", val);
+                ToolStripMenuItem item = new ToolStripMenuItem(label);
+                item.Checked = (_settings.AudioIdleDisconnectMinutes == val);
+                item.Click += delegate
+                {
+                    _settings.AudioIdleDisconnectMinutes = val;
+                    _settings.Save();
+                    ResetConnectedAudioIdleTimers();
+                    SyncMenuChecks();
+                    UpdateFlyout();
+                };
+                _audioIdleItems[val] = item;
+                audioIdleMenu.DropDownItems.Add(item);
+            }
+            menu.Items.Add(audioIdleMenu);
 
             // Refresh interval submenu
             ToolStripMenuItem intervalMenu = new ToolStripMenuItem("Refresh Interval");
@@ -3271,6 +3409,10 @@ namespace BtBatteryTray
             {
                 kv.Value.Checked = (_settings.LowBatteryThreshold == kv.Key);
             }
+            foreach (KeyValuePair<int, ToolStripMenuItem> kv in _audioIdleItems)
+            {
+                kv.Value.Checked = (_settings.AudioIdleDisconnectMinutes == kv.Key);
+            }
             foreach (KeyValuePair<int, ToolStripMenuItem> kv in _intervalItems)
             {
                 kv.Value.Checked = (_settings.PollIntervalSeconds == kv.Key);
@@ -3283,32 +3425,53 @@ namespace BtBatteryTray
         private void OnDeviceToggleRequested(object sender, DeviceToggleEventArgs e)
         {
             if (e == null || e.Device == null) return;
-            BluetoothDeviceInfo dev = e.Device;
-            bool connect = e.Connect;
-            Guid cid = dev.ContainerId;
+            StartDeviceToggle(e.Device, e.Connect, false);
+        }
 
+        private void StartDeviceToggle(BluetoothDeviceInfo dev, bool connect, bool autoIdle)
+        {
+            if (dev == null || _isDisposed) return;
+            Guid cid = dev.ContainerId;
             if (_pendingToggleStatus.ContainsKey(cid)) return;
+
+            int idleLimitSnapshot = _settings.AudioIdleDisconnectMinutes;
 
             // Keep toggled-off device cached & visible so user can always flip it back ON
             _pinnedVisibleContainers[cid] = true;
             _cachedToggledDevices[cid] = CloneDevice(dev);
 
-            _pendingToggleStatus[cid] = connect ? "Connecting..." : "Disconnecting...";
+            _pendingToggleStatus[cid] = connect
+                ? "Connecting..."
+                : (autoIdle ? "Auto-disconnecting..." : "Disconnecting...");
             _pendingToggleTarget[cid] = connect;
+            if (connect)
+            {
+                _lastAudioActivityUtc[cid] = DateTime.UtcNow;
+            }
             UpdateFlyout();
 
             ThreadPool.QueueUserWorkItem(delegate
             {
-                BluetoothConnectionManager.ToggleResult res = BluetoothConnectionManager.ToggleDevice(dev, connect);
+                // Auto-idle disconnect never triggers a UAC elevation prompt
+                BluetoothConnectionManager.ToggleResult res = BluetoothConnectionManager.ToggleDevice(dev, connect, !autoIdle);
 
                 if (!res.Success)
                 {
                     PostToUi(delegate
                     {
+                        if (_isDisposed) return;
                         _pendingToggleStatus.Remove(cid);
                         _pendingToggleTarget.Remove(cid);
+                        if (autoIdle)
+                        {
+                            // Back off so a transient audio disconnect error does not retry rapidly
+                            _lastAudioActivityUtc[cid] = DateTime.UtcNow;
+                        }
+                        else
+                        {
+                            _notifyIcon.ShowBalloonTip(3500, "BT Battery Tray", res.Message, ToolTipIcon.Warning);
+                        }
                         RefreshDevices(false);
-                        _notifyIcon.ShowBalloonTip(3500, "BT Battery Tray", res.Message, ToolTipIcon.Warning);
                     });
                     return;
                 }
@@ -3325,6 +3488,11 @@ namespace BtBatteryTray
                     {
                         try
                         {
+                            if (_isDisposed)
+                            {
+                                done = true;
+                                return;
+                            }
                             RefreshDevices(false);
                             BluetoothDeviceInfo current = FindDeviceByContainer(cid);
                             if (current != null && current.IsConnected == connect)
@@ -3335,6 +3503,26 @@ namespace BtBatteryTray
                                 {
                                     _pinnedVisibleContainers.Remove(cid);
                                     _cachedToggledDevices.Remove(cid);
+                                    if (current.IsAudioDevice())
+                                    {
+                                        _lastAudioActivityUtc[cid] = DateTime.UtcNow;
+                                    }
+                                }
+                                else
+                                {
+                                    _lastAudioActivityUtc.Remove(cid);
+                                    if (autoIdle)
+                                    {
+                                        _notifyIcon.ShowBalloonTip(
+                                            5000,
+                                            "Battery Saver",
+                                            string.Format(
+                                                CultureInfo.InvariantCulture,
+                                                "{0} disconnected after {1} min idle. Click to reconnect.",
+                                                dev.Name,
+                                                idleLimitSnapshot),
+                                            ToolTipIcon.Info);
+                                    }
                                 }
                                 UpdateFlyout();
                                 done = true;
@@ -3343,6 +3531,10 @@ namespace BtBatteryTray
                             {
                                 _pendingToggleStatus.Remove(cid);
                                 _pendingToggleTarget.Remove(cid);
+                                if (autoIdle)
+                                {
+                                    _lastAudioActivityUtc[cid] = DateTime.UtcNow;
+                                }
                                 UpdateFlyout();
                             }
                         }
@@ -3356,6 +3548,133 @@ namespace BtBatteryTray
                     if (done) break;
                 }
             });
+        }
+
+        private void CheckAudioIdleDevices()
+        {
+            if (_isDisposed || _settings.AudioIdleDisconnectMinutes <= 0) return;
+
+            List<BluetoothDeviceInfo> candidates = new List<BluetoothDeviceInfo>();
+            DateTime now = DateTime.UtcNow;
+            for (int i = 0; i < _devices.Count; i++)
+            {
+                BluetoothDeviceInfo d = _devices[i];
+                if (d.IsConnected && d.IsAudioDevice() && !_pendingToggleStatus.ContainsKey(d.ContainerId))
+                {
+                    if (!_lastAudioActivityUtc.ContainsKey(d.ContainerId))
+                    {
+                        _lastAudioActivityUtc[d.ContainerId] = now;
+                    }
+                    candidates.Add(CloneDevice(d));
+                }
+            }
+
+            if (candidates.Count == 0) return;
+            if (Interlocked.CompareExchange(ref _audioCheckInFlight, 1, 0) != 0) return;
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    Dictionary<Guid, bool> activeMap = new Dictionary<Guid, bool>();
+                    for (int i = 0; i < candidates.Count; i++)
+                    {
+                        BluetoothDeviceInfo d = candidates[i];
+                        activeMap[d.ContainerId] = BluetoothConnectionManager.HasActiveAudio(d.ContainerId, d.Name);
+                    }
+
+                    PostToUi(delegate
+                    {
+                        if (_isDisposed) return;
+                        ProcessAudioActivityResults(activeMap);
+                    });
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _audioCheckInFlight, 0);
+                }
+            });
+        }
+
+        private void ProcessAudioActivityResults(Dictionary<Guid, bool> activeMap)
+        {
+            if (_isDisposed || activeMap == null) return;
+            int limitMins = _settings.AudioIdleDisconnectMinutes;
+            DateTime now = DateTime.UtcNow;
+            bool refreshVisibleFlyout = false;
+
+            foreach (KeyValuePair<Guid, bool> kv in activeMap)
+            {
+                Guid cid = kv.Key;
+                BluetoothDeviceInfo dev = FindDeviceByContainer(cid);
+                if (dev == null || !dev.IsConnected || _pendingToggleStatus.ContainsKey(cid))
+                {
+                    continue;
+                }
+
+                if (kv.Value)
+                {
+                    _lastAudioActivityUtc[cid] = now;
+                    refreshVisibleFlyout = true;
+                }
+                else
+                {
+                    DateTime lastActive;
+                    if (!_lastAudioActivityUtc.TryGetValue(cid, out lastActive))
+                    {
+                        _lastAudioActivityUtc[cid] = now;
+                        lastActive = now;
+                    }
+
+                    double elapsedMinutes = (now - lastActive).TotalMinutes;
+                    if (limitMins > 0 && elapsedMinutes >= limitMins)
+                    {
+                        StartDeviceToggle(dev, false, true);
+                    }
+                    else
+                    {
+                        refreshVisibleFlyout = true;
+                    }
+                }
+            }
+
+            if (refreshVisibleFlyout && _flyout.Visible)
+            {
+                UpdateFlyout();
+            }
+        }
+
+        private void ResetConnectedAudioIdleTimers()
+        {
+            DateTime now = DateTime.UtcNow;
+            for (int i = 0; i < _devices.Count; i++)
+            {
+                BluetoothDeviceInfo d = _devices[i];
+                if (d.IsConnected && d.IsAudioDevice())
+                {
+                    _lastAudioActivityUtc[d.ContainerId] = now;
+                }
+            }
+        }
+
+        private Dictionary<Guid, int> BuildIdleMinutesMap()
+        {
+            Dictionary<Guid, int> map = new Dictionary<Guid, int>();
+            if (_settings.AudioIdleDisconnectMinutes <= 0) return map;
+
+            DateTime now = DateTime.UtcNow;
+            for (int i = 0; i < _devices.Count; i++)
+            {
+                BluetoothDeviceInfo d = _devices[i];
+                DateTime lastActive;
+                if (d.IsConnected && d.IsAudioDevice() && _lastAudioActivityUtc.TryGetValue(d.ContainerId, out lastActive))
+                {
+                    int mins = (int)Math.Floor((now - lastActive).TotalMinutes);
+                    if (mins < 0) mins = 0;
+                    map[d.ContainerId] = mins;
+                }
+            }
+            return map;
         }
 
         private static BluetoothDeviceInfo CloneDevice(BluetoothDeviceInfo src)
@@ -3388,7 +3707,13 @@ namespace BtBatteryTray
 
         private void UpdateFlyout()
         {
-            _flyout.UpdateData(_devices, _settings, _lastUpdated, _pendingToggleStatus, _pinnedVisibleContainers);
+            _flyout.UpdateData(
+                _devices,
+                _settings,
+                _lastUpdated,
+                _pendingToggleStatus,
+                _pinnedVisibleContainers,
+                BuildIdleMinutesMap());
         }
 
         private void TriggerUpdateCheck(bool userInitiated)
@@ -3399,6 +3724,7 @@ namespace BtBatteryTray
                 AutoUpdater.UpdateCheckStatus status = AutoUpdater.CheckAndApply(snapshot);
                 PostToUi(delegate
                 {
+                    if (_isDisposed) return;
                     if (status == AutoUpdater.UpdateCheckStatus.UpdateApplying)
                     {
                         ExitThread();
@@ -3428,6 +3754,7 @@ namespace BtBatteryTray
 
         private void PostToUi(MethodInvoker action)
         {
+            if (_isDisposed) return;
             if (_uiContext != null)
             {
                 _uiContext.Post(delegate { action(); }, null);
@@ -3492,6 +3819,19 @@ namespace BtBatteryTray
             }
         }
 
+        private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (e.Mode == PowerModes.Resume)
+            {
+                PostToUi(delegate
+                {
+                    if (_isDisposed) return;
+                    ResetConnectedAudioIdleTimers();
+                    RefreshDevices(false);
+                });
+            }
+        }
+
         private void ShowFlyout()
         {
             UpdateFlyout();
@@ -3537,6 +3877,34 @@ namespace BtBatteryTray
                 _devices = scanned;
                 _lastDiagnosticReport = diag;
                 _lastUpdated = DateTime.Now;
+
+                // Track connected audio devices so idle timers start fresh on each new connection
+                HashSet<Guid> connectedAudio = new HashSet<Guid>();
+                DateTime nowUtc = DateTime.UtcNow;
+                for (int i = 0; i < _devices.Count; i++)
+                {
+                    BluetoothDeviceInfo d = _devices[i];
+                    if (d.IsConnected && d.IsAudioDevice())
+                    {
+                        connectedAudio.Add(d.ContainerId);
+                        if (!_lastAudioActivityUtc.ContainsKey(d.ContainerId))
+                        {
+                            _lastAudioActivityUtc[d.ContainerId] = nowUtc;
+                        }
+                    }
+                }
+                List<Guid> staleAudio = new List<Guid>();
+                foreach (Guid cid in _lastAudioActivityUtc.Keys)
+                {
+                    if (!connectedAudio.Contains(cid))
+                    {
+                        staleAudio.Add(cid);
+                    }
+                }
+                for (int i = 0; i < staleAudio.Count; i++)
+                {
+                    _lastAudioActivityUtc.Remove(staleAudio[i]);
+                }
 
                 UpdateTrayVisuals();
                 UpdateFlyout();
@@ -3698,11 +4066,15 @@ namespace BtBatteryTray
 
         protected override void ExitThreadCore()
         {
+            _isDisposed = true;
             SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
+            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             _pollTimer.Stop();
             _pollTimer.Dispose();
             _debounceTimer.Stop();
             _debounceTimer.Dispose();
+            _audioActivityTimer.Stop();
+            _audioActivityTimer.Dispose();
             _updateTimer.Stop();
             _updateTimer.Dispose();
             _msgWindow.Dispose();
