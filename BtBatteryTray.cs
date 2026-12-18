@@ -21,7 +21,7 @@ namespace BtBatteryTray
 {
     internal static class Program
     {
-        internal const string AppVersion = "1.4.0";
+        internal const string AppVersion = "1.4.1";
         private const string MutexName = "Local\\BtBatteryTray_SingleInstance_v1";
         internal static uint ShowFlyoutMessage;
 
@@ -142,6 +142,7 @@ namespace BtBatteryTray
         public bool ShowDisconnected;
         public bool AutoUpdateEnabled;
         public int AudioIdleDisconnectMinutes;
+        public int AudioIdleDefaultVersion;
         public string WatchSourcePath;
 
         internal static string InstallDir
@@ -165,13 +166,15 @@ namespace BtBatteryTray
             PollIntervalSeconds = 30;
             ShowDisconnected = true;
             AutoUpdateEnabled = true;
-            AudioIdleDisconnectMinutes = 15;
+            AudioIdleDisconnectMinutes = 7;
+            AudioIdleDefaultVersion = 2;
             WatchSourcePath = string.Empty;
         }
 
         public static AppSettings Load()
         {
             AppSettings settings = new AppSettings();
+            int loadedDefaultVer = 0;
             try
             {
                 if (!File.Exists(SettingsPath)) return settings;
@@ -199,6 +202,10 @@ namespace BtBatteryTray
                     {
                         if (intVal >= 0 && intVal <= 180) settings.AudioIdleDisconnectMinutes = intVal;
                     }
+                    else if (key == "AudioIdleDefaultVersion" && int.TryParse(val, out intVal))
+                    {
+                        loadedDefaultVer = intVal;
+                    }
                     else if (key == "ShowDisconnected" && bool.TryParse(val, out boolVal))
                     {
                         settings.ShowDisconnected = boolVal;
@@ -211,6 +218,21 @@ namespace BtBatteryTray
                     {
                         settings.WatchSourcePath = val;
                     }
+                }
+
+                // One-time migration from v1.4.0 default (15m) to 7m
+                if (loadedDefaultVer < 2)
+                {
+                    settings.AudioIdleDefaultVersion = 2;
+                    if (settings.AudioIdleDisconnectMinutes == 15)
+                    {
+                        settings.AudioIdleDisconnectMinutes = 7;
+                    }
+                    settings.Save();
+                }
+                else
+                {
+                    settings.AudioIdleDefaultVersion = loadedDefaultVer;
                 }
             }
             catch
@@ -233,6 +255,7 @@ namespace BtBatteryTray
                 sb.AppendLine("LowBatteryThreshold=" + LowBatteryThreshold.ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("PollIntervalSeconds=" + PollIntervalSeconds.ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("AudioIdleDisconnectMinutes=" + AudioIdleDisconnectMinutes.ToString(CultureInfo.InvariantCulture));
+                sb.AppendLine("AudioIdleDefaultVersion=" + AudioIdleDefaultVersion.ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("ShowDisconnected=" + (ShowDisconnected ? "true" : "false"));
                 sb.AppendLine("AutoUpdateEnabled=" + (AutoUpdateEnabled ? "true" : "false"));
                 if (!string.IsNullOrEmpty(WatchSourcePath))
@@ -3302,7 +3325,7 @@ namespace BtBatteryTray
 
             // Earbuds / Headphones auto-disconnect on audio inactivity
             ToolStripMenuItem audioIdleMenu = new ToolStripMenuItem("Earbuds Auto-Disconnect");
-            int[] idleOptions = new int[] { 5, 10, 15, 30, 60, 0 };
+            int[] idleOptions = new int[] { 5, 7, 10, 15, 30, 60, 0 };
             for (int i = 0; i < idleOptions.Length; i++)
             {
                 int val = idleOptions[i];
